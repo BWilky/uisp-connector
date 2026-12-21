@@ -3,7 +3,8 @@
 A small MCP server that lets Claude read a Ubiquiti UISP server and, if you allow it, restart a device or
 power-cycle a PoE port. Written from UISP's published API description. No code was taken from other projects.
 
-**Status: tested against a simulated UISP only.** Try the read-only tools on your real server first.
+**Status:** the read-only tools have been checked against a real UISP 3.1 server. Restart and PoE cycle have only
+been tested against a simulated UISP, so try them on something unimportant first.
 
 ## Tools
 
@@ -21,8 +22,8 @@ power-cycle a PoE port. Written from UISP's published API description. No code w
 You need a machine with Docker that can reach UISP, and an HTTPS address that Anthropic's cloud can reach
 (a reverse proxy or tunnel). If you already publish another MCP connector, the same route will probably work here.
 
-On a Raspberry Pi the operating system must be 64-bit: `dpkg --print-architecture` should print `arm64`. The image
-does not build on a 32-bit system.
+On a Raspberry Pi the operating system must be 64-bit for Docker: `dpkg --print-architecture` should print `arm64`.
+The image does not build on a 32-bit system; use "Without Docker" below instead.
 
 1. In UISP, create an API token under your user's settings. Use a **read-only** token to begin with.
 2. In this folder:
@@ -47,6 +48,20 @@ Request headers are in beta and not on every account. If you don't see the secti
 **Self-signed or private UISP certificate:** save the certificate, or the certificate of the authority that signed
 it, as a file. Mount it into the container and set `UISP_CA_FILE` to its path. The host name in `UISP_URL` must match
 the certificate. There is no option to turn checks off; if the certificate is refused, the error says why.
+
+**Without Docker** (works on 32-bit Raspberry Pi OS; needs `gcc` and `libffi-dev`, and [uv](https://docs.astral.sh/uv/)):
+
+```sh
+sudo useradd --system --home-dir /opt/uisp-mcp --create-home --shell /usr/sbin/nologin uispmcp
+sudo -u uispmcp -H git clone https://github.com/BWilky/uisp-connector.git /opt/uisp-mcp/app
+sudo -u uispmcp -H uv venv --python 3.13 /opt/uisp-mcp/venv
+sudo -u uispmcp -H env VIRTUAL_ENV=/opt/uisp-mcp/venv uv pip install --require-hashes -r /opt/uisp-mcp/app/requirements.lock
+sudo cp /opt/uisp-mcp/app/deploy/uisp-connector.service /etc/systemd/system/
+```
+
+Put the settings from `.env.example` in `/etc/uisp-mcp/uisp.env`, plus `PYTHONPATH=/opt/uisp-mcp/app/src`,
+`UISP_TOKEN_FILE=/etc/uisp-mcp/uisp_token` and `CONNECTOR_TOKEN_FILE=/etc/uisp-mcp/connector_token`. Create the two
+token files as in step 2, owned by `root:uispmcp` with mode `640`. Then `sudo systemctl enable --now uisp-connector`.
 
 **Local use, no web address needed:**
 `claude mcp add uisp -e UISP_URL=... -e UISP_TOKEN_FILE=... -e PYTHONPATH=$PWD/src -- python -m uisp_connector --stdio`

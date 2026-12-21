@@ -106,7 +106,7 @@ class Service:
     async def get_device(self, device_id: str) -> dict:
         device = await self.client.device(device_id)
         over = _d(device.get("overview"))
-        extra = ("uptime", "cpu", "ram", "temperature", "signal", "outageScore", "lastSeen")
+        extra = ("uptime", "cpu", "ram", "temperature", "signal", "linkOutageScore", "lastSeen")
         uplink = _d(device.get("uplinkDevice"))
         return {
             **device_row(device),

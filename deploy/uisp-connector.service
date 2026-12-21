@@ -1,0 +1,32 @@
+# systemd unit for running without Docker. See "Without Docker" in README.md.
+[Unit]
+Description=UISP MCP connector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=uispmcp
+EnvironmentFile=/etc/uisp-mcp/uisp.env
+ExecStart=/opt/uisp-mcp/venv/bin/python -m uisp_connector
+StandardInput=null
+Restart=on-failure
+RestartSec=5
+# A stop waits for a PoE cycle in progress to put power back
+TimeoutStopSec=90
+
+# The connector needs the network and read access to its own files, nothing else
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

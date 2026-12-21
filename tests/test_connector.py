@@ -164,6 +164,12 @@ def test_find_mac_says_when_a_table_was_cut_short(svc, monkeypatch):
     assert run(svc.find_mac(AP))["mac_tables_cut_short"] == ["Core"]
 
 
+def test_device_health_uses_uisp_field_names(svc, uisp):  # names confirmed against UISP 3.1
+    uisp.devices[0]["overview"].update({"uptime": 60, "cpu": 5, "ram": 40, "temperature": 57, "signal": -53, "linkOutageScore": 0.99})
+    health = run(svc.get_device(SW))
+    assert (health["uptime"], health["temperature"], health["signal"], health["linkOutageScore"]) == (60, 57, -53, 0.99)
+
+
 def test_unlisted_fields_are_not_returned(svc):
     assert "do-not-leak" not in json.dumps([run(svc.get_device(SW)), run(svc.list_devices(None, None, None, 50))])
 
