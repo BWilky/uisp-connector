@@ -1,0 +1,23 @@
+[project]
+name = "uisp-connector"
+version = "0.1.0"
+description = "Small, security-first MCP connector for Ubiquiti UISP (NMS API v2.1)"
+requires-python = ">=3.12"
+dependencies = ["mcp>=2.4,<3", "httpx>=0.29,<1", "uvicorn>=0.58,<1"]
+
+[project.scripts]
+uisp-connector = "uisp_connector.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=9", "bandit>=1.8", "pip-audit>=2.9"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/uisp_connector"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

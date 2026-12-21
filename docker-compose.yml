@@ -1,0 +1,17 @@
+services:
+  uisp-connector:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      UISP_TOKEN_FILE: /run/secrets/uisp_token
+      CONNECTOR_TOKEN_FILE: /run/secrets/connector_token
+    secrets: [uisp_token, connector_token]
+    # Reachable from this machine only; your HTTPS reverse proxy forwards to it
+    ports: ["127.0.0.1:8080:8080"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+secrets:
+  uisp_token: { file: ./secrets/uisp_token }
+  connector_token: { file: ./secrets/connector_token }

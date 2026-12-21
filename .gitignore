@@ -1,0 +1,7 @@
+.venv/
+.env
+secrets/
+__pycache__/
+.pytest_cache/
+dist/
+REVIEW.md
