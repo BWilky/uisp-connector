@@ -1,11 +1,20 @@
 import asyncio
 import copy
+import datetime
+import http.server
 import json
+import os
+import signal
+import ssl
+import sys
+import threading
 
 import anyio
 import httpx
 import pytest
 
+from uisp_connector import __main__ as main_module
+from uisp_connector import client as client_module
 from uisp_connector import service as service_module
 from uisp_connector.client import UispClient, UispError
 from uisp_connector.config import Config, ConfigError, load_config
@@ -28,7 +37,7 @@ def device(id_, name, mac):
 
 class FakeUisp:
     def __init__(self):
-        self.requests, self.fail_puts, self.raise_puts = [], 0, 0
+        self.requests, self.fail_puts, self.raise_puts, self.refuse_puts = [], 0, 0, False
         self.devices = [device(SW, "Edge-Switch", "00:00:5e:00:53:10"), device(CORE, "Core", "00:00:5e:00:53:01")]
         self.ports = {
             "0/1": {"identification": {"name": "0/1"}, "enabled": True, "poe": {"output": "48v", "capacities": ["off", "48v"]}},
@@ -57,11 +66,15 @@ class FakeUisp:
             case ["devices"]: return ok(self.devices)
             case ["devices", _, "restart"]: return ok({"result": True, "message": ""})
             case ["devices", id_, "mac-table"]:
-                return ok({"macTable": [{"interfaceId": p, "mac": m} for p, m in self.macs[id_]]})
+                count, page = int(request.url.params["count"]), int(request.url.params["page"])
+                rows = self.macs[id_][(page - 1) * count : page * count]
+                return ok({"macTable": [{"interfaceId": p, "mac": m} for p, m in rows]})
             case ["devices", _, "interfaces"]: return ok(list(self.ports.values()))
             case ["devices", _, "interfaces", port] if request.method == "GET":
                 return ok(self.ports[port]) if port in self.ports else httpx.Response(404)
             case ["devices", _, "interfaces", port]:
+                if self.refuse_puts:
+                    return httpx.Response(403)
                 if self.raise_puts:
                     self.raise_puts -= 1
                     raise httpx.ReadTimeout("slow")
@@ -107,6 +120,10 @@ def test_defaults_are_safe_and_secrets_hidden():
     assert "uisp-secret" not in repr(config) and TOKEN not in repr(config)
 
 
+def test_blank_host_stays_local():  # an empty host would make uvicorn listen on every interface
+    assert load_config({**ENV, "CONNECTOR_HOST": " "}).host == "127.0.0.1"
+
+
 # -- IDs cannot reach other endpoints ----------------------------------------
 @pytest.mark.parametrize("bad", ["../vault/x/credentials", "..", "", f"{SW}/../../vault", f"{SW}\n", "%2e%2e", f"{SW}?a=b"])
 def test_crafted_ids_never_leave_the_connector(svc, uisp, bad):
@@ -132,6 +149,19 @@ def test_port_slash_is_encoded(svc, uisp):
 def test_find_mac_puts_closest_port_first(svc):
     result = run(svc.find_mac("00005E0053AF"))
     assert [(h["device"], h["port"], h["macs_on_port"]) for h in result["seen_on"]] == [("Edge-Switch", "0/1", 1), ("Core", "0/5", 3)]
+
+
+def test_find_mac_reads_every_page(svc, monkeypatch):
+    monkeypatch.setattr(service_module, "MAC_TABLE_PAGE", 2)
+    result = run(svc.find_mac(AP))
+    assert [(h["device"], h["macs_on_port"]) for h in result["seen_on"]] == [("Edge-Switch", 1), ("Core", 3)]
+    assert result["mac_tables_cut_short"] == []
+
+
+def test_find_mac_says_when_a_table_was_cut_short(svc, monkeypatch):
+    monkeypatch.setattr(service_module, "MAC_TABLE_PAGE", 2)
+    monkeypatch.setattr(service_module, "MAC_TABLE_MAX_PAGES", 1)
+    assert run(svc.find_mac(AP))["mac_tables_cut_short"] == ["Core"]
 
 
 def test_unlisted_fields_are_not_returned(svc):
@@ -231,6 +261,154 @@ def test_disconnect_mid_cycle_still_restores(uisp, monkeypatch):
             await svc.cycle_poe(SW, "0/1", 3, code)
     run(go())
     assert uisp.poe_history == ["off", "48v"]
+
+
+def test_refused_cycle_says_nothing_changed(svc, uisp):  # e.g. a read-only UISP token
+    code = run(svc.cycle_poe(SW, "0/1", 5, None))["confirmation_code"]
+    uisp.refuse_puts = True
+    with pytest.raises(UispError, match="Nothing was changed") as err:
+        run(svc.cycle_poe(SW, "0/1", 5, code))
+    assert "URGENT" not in str(err.value) and len(uisp.writes) == 1
+    assert uisp.ports["0/1"]["poe"]["output"] == "48v"
+
+
+def test_edit_made_during_cycle_is_kept(uisp, monkeypatch):
+    real = asyncio.sleep
+
+    async def edit_then_sleep(seconds):
+        uisp.ports["0/1"]["identification"]["description"] = "edited in UISP"
+        await real(0)
+
+    monkeypatch.setattr(service_module.asyncio, "sleep", edit_then_sleep)
+    svc = Service(UispClient(CONFIG, httpx.MockTransport(uisp)))
+    code = run(svc.cycle_poe(SW, "0/1", 5, None))["confirmation_code"]
+    assert run(svc.cycle_poe(SW, "0/1", 5, code))["done"]
+    assert uisp.ports["0/1"]["identification"]["description"] == "edited in UISP"
+    assert uisp.ports["0/1"]["poe"]["output"] == "48v"
+
+
+def test_port_changed_while_waiting_is_not_cycled(svc, uisp):
+    async def go():
+        code = (await svc.cycle_poe(SW, "0/1", 5, None))["confirmation_code"]
+        async with svc._write_lock:  # another write is in progress
+            waiting = asyncio.ensure_future(svc.cycle_poe(SW, "0/1", 5, code))
+            while not svc._write_lock._waiters:
+                await asyncio.sleep(0)
+            uisp.ports["0/1"]["poe"]["output"] = "24v"
+        await waiting
+
+    with pytest.raises(UispError, match="changed"):
+        run(go())
+    assert uisp.writes == []
+
+
+# -- certificates ---------------------------------------------------------------
+@pytest.fixture
+def https_uisp(tmp_path):
+    """A real HTTPS server whose certificate comes from a home-made authority.
+
+    The certificate has no authority key identifier, as many home-made ones don't.
+    Python 3.13's strict mode refuses that even when the authority is trusted.
+    """
+    pytest.importorskip("cryptography")
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def certificate(subject, public_key, signer, *extensions):
+        builder = (x509.CertificateBuilder()
+                   .subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, subject)]))
+                   .issuer_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Test authority")]))
+                   .public_key(public_key).serial_number(x509.random_serial_number())
+                   .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=1)))
+        for extension, critical in extensions:
+            builder = builder.add_extension(extension, critical)
+        return builder.sign(signer, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+    ca_key, key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_file, cert_file, key_file = tmp_path / "ca.pem", tmp_path / "cert.pem", tmp_path / "key.pem"
+    ca_file.write_bytes(certificate(
+        "Test authority", ca_key.public_key(), ca_key, (x509.BasicConstraints(ca=True, path_length=None), True),
+        (x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), False)))
+    cert_file.write_bytes(certificate(
+        "localhost", key.public_key(), ca_key, (x509.SubjectAlternativeName([x509.DNSName("localhost")]), False)))
+    key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"version": "9.9"}'
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert_file, key_file)
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1], str(ca_file)
+    server.shutdown()
+    server.server_close()
+
+
+def tls_config(host, port, ca_file):
+    return Config(api_base=f"https://{host}:{port}/nms/api/v2.1", uisp_token="uisp-secret", ca_file=ca_file)
+
+
+def test_certificate_from_authority_in_ca_file_is_accepted(https_uisp):
+    port, ca = https_uisp
+    assert run(UispClient(tls_config("localhost", port, ca)).version()) == {"version": "9.9"}
+
+
+@pytest.mark.parametrize("host,ca,reason", [
+    ("localhost", False, "issuer"),    # authority not in UISP_CA_FILE: still refused
+    ("127.0.0.1", True, "127.0.0.1"),  # trusted authority, wrong host name: still refused
+])
+def test_certificate_errors_give_the_reason(https_uisp, monkeypatch, host, ca, reason):
+    port, ca_file = https_uisp
+    monkeypatch.setattr("uisp_connector.client.asyncio.sleep", lambda s, r=asyncio.sleep: r(0))
+    with pytest.raises(UispError, match=reason):
+        run(UispClient(tls_config(host, port, ca_file if ca else None)).version())
+
+
+def test_tls_checks_stay_on_and_public_authorities_are_always_known(https_uisp):
+    for context in (client_module.tls_context(None), client_module.tls_context(https_uisp[1])):
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert client_module.tls_context(None).verify_flags & ssl.VERIFY_X509_STRICT
+    assert client_module.tls_context(None).cert_store_stats()["x509_ca"] > 100  # even where Python ships no CA store
+
+
+# -- stopping -------------------------------------------------------------------
+@pytest.mark.skipif(sys.platform == "win32", reason="no signal handlers on the event loop on Windows")
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_stop_signal_in_stdio_mode_waits_for_a_write_in_flight(uisp, sig):
+    events = []
+    svc = Service(UispClient(CONFIG, httpx.MockTransport(uisp)))
+
+    async def serve():
+        async def cycle():
+            async with svc._write_lock:
+                with anyio.CancelScope(shield=True):
+                    await asyncio.sleep(0.2)
+                    events.append("power restored")
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(cycle)
+            await asyncio.sleep(0.05)
+            os.kill(os.getpid(), sig)
+            await asyncio.sleep(30)
+            events.append("carried on serving")
+
+    main_module.run_stdio(serve, svc.wait_for_writes, exit_now=lambda code: events.append(f"exit {code}"))
+    assert events == ["power restored", "exit 0"]
 
 
 # -- server surface -----------------------------------------------------------

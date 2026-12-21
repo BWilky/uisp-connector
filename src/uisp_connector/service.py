@@ -11,11 +11,12 @@ from typing import Any
 
 import anyio
 
-from .client import UispClient, UispError, check_uuid
+from .client import Refused, UispClient, UispError, check_uuid
 
 audit = logging.getLogger("uisp_connector.audit")
 
-MAC_TABLE_LIMIT = 2000
+MAC_TABLE_PAGE = 2000
+MAC_TABLE_MAX_PAGES = 10
 MAX_SWITCHES = 80
 CONFIRM_SECONDS = 300
 RESTORE_ATTEMPTS = 6
@@ -125,14 +126,17 @@ class Service:
         switches = [d for d in devices if d["type"] in SWITCH_TYPES and d["id"]]
         gate = asyncio.Semaphore(5)
         failed: list[str] = []
+        cut_short: list[str] = []
 
         async def look(device: dict) -> list[dict]:
             try:
                 async with gate:
-                    table = await self.client.mac_table(device["id"], MAC_TABLE_LIMIT)
+                    table, complete = await self.client.mac_table(device["id"], MAC_TABLE_PAGE, MAC_TABLE_MAX_PAGES)
             except UispError:
                 failed.append(str(device["name"]))
                 return []
+            if not complete:
+                cut_short.append(str(device["name"]))
             on_port: dict[str, set[str]] = {}
             for entry in table:
                 on_port.setdefault(str(entry.get("interfaceId")), set()).add(norm_mac(entry.get("mac")))
@@ -149,6 +153,8 @@ class Service:
             "seen_on": hits,
             "switches_checked": min(len(switches), MAX_SWITCHES) - len(failed),
             "switches_not_checked": failed + [str(d["name"]) for d in switches[MAX_SWITCHES:]],
+            # Only part of these switches' tables could be read, so the MAC may be on them without showing here.
+            "mac_tables_cut_short": sorted(cut_short),
         }
 
     async def list_sites(self, search: str | None, limit: int) -> dict:
@@ -192,6 +198,11 @@ class Service:
         if not saved or saved[0] != action or saved[1] <= time.monotonic():
             raise UispError("That confirmation code is wrong, used, or expired. Ask for a new preview.")
 
+    async def wait_for_writes(self) -> None:
+        """Return once no restart or PoE cycle is under way."""
+        async with self._write_lock:
+            pass
+
     async def restart_device(self, device_id: str, code: str | None) -> dict:
         device_id = check_uuid(device_id).lower()
         action = ("restart", device_id)
@@ -226,8 +237,10 @@ class Service:
         name = device_row(device)["name"]
         if not code:
             try:
-                table = await self.client.mac_table(device_id, MAC_TABLE_LIMIT)
+                table, complete = await self.client.mac_table(device_id, MAC_TABLE_PAGE, MAC_TABLE_MAX_PAGES)
                 macs: Any = sorted({norm_mac(e.get("mac")) for e in table if str(e.get("interfaceId")) == port})[:20]
+                if not complete:
+                    macs.append("more may be behind this port: the MAC table was too large to read fully")
             except UispError:
                 macs = "unknown (could not read the MAC table)"
             return self._preview(action, f"Turn PoE off for {off_seconds}s on {name} port {port}, then back to {output}. "
@@ -237,16 +250,37 @@ class Service:
         async with self._write_lock:
             # Finish and restore power even if the caller disconnects part-way.
             with anyio.CancelScope(shield=True):
-                return await self._cycle(device_id, port, iface, output, off_seconds, str(name))
+                return await self._cycle(device_id, port, output, off_seconds, str(name))
 
-    async def _cycle(self, device_id: str, port: str, iface: dict, output: str, seconds: int, name: str) -> dict:
+    async def _output(self, device_id: str, port: str) -> Any:
+        """The port's PoE setting right now, or None if it cannot be read."""
+        try:
+            return _d((await self.client.interface(device_id, port)).get("poe")).get("output")
+        except UispError:
+            return None
+
+    async def _cycle(self, device_id: str, port: str, output: str, seconds: int, name: str) -> dict:
+        # Read the port again now that no other write is running: it may have changed while this call
+        # waited, and the whole object is about to be written back.
+        iface = await self.client.interface(device_id, port)
+        if _d(iface.get("identification")).get("name") != port or _d(iface.get("poe")).get("output") != output:
+            raise UispError("That port changed since the preview. Nothing was changed; ask for a new preview.")
+
         audit.warning("poe off device=%s port=%s restore_to=%s seconds=%d", device_id, port, output, seconds)
         off_error = None
         try:
             await self.client.set_poe(device_id, port, iface, "off")
-            await asyncio.sleep(seconds)
+        except Refused as exc:
+            # A clear no, e.g. a read-only token. Confirm the port is untouched rather than assume it.
+            if await self._output(device_id, port) == output:
+                audit.warning("poe off refused device=%s port=%s: %s", device_id, port, exc)
+                raise UispError(f"PoE on {name} port {port} was not cycled: {exc}. Nothing was changed.") from None
+            off_error = str(exc)
         except UispError as exc:
-            off_error = str(exc)  # it may still have applied, so always restore
+            off_error = str(exc)  # no clear answer: it may still have applied, so always restore
+        else:
+            await asyncio.sleep(seconds)
+
         if not await self._restore(device_id, port, iface, output):
             audit.error("POE NOT RESTORED device=%s port=%s restore_to=%s", device_id, port, output)
             raise UispError(f"URGENT: could not confirm PoE came back on {name} port {port}. "
@@ -256,15 +290,25 @@ class Service:
             raise UispError(f"PoE may not have been cycled: {off_error}. The port is set to {output}.")
         return {"done": True, "message": f"PoE on {name} port {port} was cycled and is back to {output}."}
 
-    async def _restore(self, device_id: str, port: str, iface: dict, output: str) -> bool:
+    async def _restore(self, device_id: str, port: str, last_known: dict, output: str) -> bool:
         for attempt in range(RESTORE_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(min(2 ** (attempt - 1), 10))
             try:
-                await self.client.set_poe(device_id, port, iface, output)
-                if _d((await self.client.interface(device_id, port)).get("poe")).get("output") == output:
+                # Write back the port as it is now, so an edit made in UISP during the cycle is kept.
+                # If it cannot be read, restoring power matters more: use the copy from before.
+                try:
+                    current = await self.client.interface(device_id, port)
+                except UispError:
+                    current = last_known
+                if not isinstance(current.get("poe"), dict):
+                    current = last_known
+                await self.client.set_poe(device_id, port, current, output)
+                if await self._output(device_id, port) == output:
                     return True
+                audit.warning("poe restore attempt %d not confirmed", attempt + 1)
             except UispError as exc:
                 audit.warning("poe restore attempt %d failed: %s", attempt + 1, exc)
-            await asyncio.sleep(min(2**attempt, 10))
         return False
 
     def _preview(self, action: tuple, summary: str, **details: Any) -> dict:

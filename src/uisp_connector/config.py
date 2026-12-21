@@ -84,7 +84,8 @@ def load_config(env: Mapping[str, str] | None = None, *, http: bool = True) -> C
         connector_token=connector_token,
         ca_file=ca_file,
         enable_writes=env.get("ENABLE_WRITES", "").strip().lower() == "true",
-        host=env.get("CONNECTOR_HOST", "127.0.0.1").strip(),
+        # Never empty: uvicorn would take that to mean every network interface.
+        host=env.get("CONNECTOR_HOST", "").strip() or "127.0.0.1",
         port=port,
         allowed_hosts=hosts,
     )

@@ -3,7 +3,7 @@ name = "uisp-connector"
 version = "0.1.0"
 description = "Small, security-first MCP connector for Ubiquiti UISP (NMS API v2.1)"
 requires-python = ">=3.12"
-dependencies = ["mcp>=2.4,<3", "httpx>=0.29,<1", "uvicorn>=0.58,<1"]
+dependencies = ["mcp>=2.4,<3", "httpx>=0.29,<1", "uvicorn>=0.58,<1", "certifi>=2026.1"]
 
 [project.scripts]
 uisp-connector = "uisp_connector.__main__:main"

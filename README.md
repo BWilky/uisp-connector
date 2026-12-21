@@ -21,6 +21,9 @@ power-cycle a PoE port. Written from UISP's published API description. No code w
 You need a machine with Docker that can reach UISP, and an HTTPS address that Anthropic's cloud can reach
 (a reverse proxy or tunnel). If you already publish another MCP connector, the same route will probably work here.
 
+On a Raspberry Pi the operating system must be 64-bit: `dpkg --print-architecture` should print `arm64`. The image
+does not build on a 32-bit system.
+
 1. In UISP, create an API token under your user's settings. Use a **read-only** token to begin with.
 2. In this folder:
 
@@ -41,8 +44,9 @@ You need a machine with Docker that can reach UISP, and an HTTPS address that An
 Request headers are in beta and not on every account. If you don't see the section, have your proxy do the sign-in
 (OAuth) and add the `authorization` header itself. Do not remove the token check.
 
-**Self-signed UISP certificate:** save the certificate as a file, mount it into the container and set `UISP_CA_FILE`
-to its path. The host name in `UISP_URL` must match the certificate. There is no option to turn checks off.
+**Self-signed or private UISP certificate:** save the certificate, or the certificate of the authority that signed
+it, as a file. Mount it into the container and set `UISP_CA_FILE` to its path. The host name in `UISP_URL` must match
+the certificate. There is no option to turn checks off; if the certificate is refused, the error says why.
 
 **Local use, no web address needed:**
 `claude mcp add uisp -e UISP_URL=... -e UISP_TOKEN_FILE=... -e PYTHONPATH=$PWD/src -- python -m uisp_connector --stdio`
@@ -57,9 +61,14 @@ action. It is a guard against mistakes, not proof that a person agreed, so keep 
 these two tools.
 
 PoE cycling writes the port's settings back with PoE off, waits, restores the original value and checks it. It refuses
-ports with no PoE, PoE already off, passthrough, or the device's own uplink as UISP reports it. **If the connector or
-its machine stops during the off period, the port stays off** until someone turns it on in UISP. Don't cycle a port that
-carries the connector's own network path.
+ports with no PoE, PoE already off, passthrough, or the device's own uplink as UISP reports it. It reads the port again
+just before each write, so it refuses a port that changed since the preview and keeps an edit made in UISP during the
+cycle. If UISP rejects the change, for example because the token is read-only, it says so and changes nothing.
+
+A normal stop waits for a cycle in progress to put power back: `docker compose stop` and `up -d` allow 90 seconds, and
+the local mode finishes the cycle before it exits on SIGTERM or Ctrl-C. **If the process is killed or the machine loses
+power during the off period, the port stays off** until someone turns it on in UISP. Don't cycle a port that carries
+the connector's own network path.
 
 ## Safety design
 

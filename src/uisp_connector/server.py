@@ -51,8 +51,8 @@ def safe(fn):
     return wrapper
 
 
-def build_server(config: Config, client: UispClient) -> MCPServer:
-    service = Service(client)
+def build_server(config: Config, client: UispClient, service: Service | None = None) -> MCPServer:
+    service = service or Service(client)
     mcp = MCPServer("uisp-connector", instructions=INSTRUCTIONS, version="0.1.0", log_level="WARNING")
 
     @mcp.tool(annotations=READ)
@@ -82,7 +82,8 @@ def build_server(config: Config, client: UispClient) -> MCPServer:
     @mcp.tool(annotations=READ)
     @safe
     async def uisp_find_mac(mac: Annotated[str, Field(max_length=32)]) -> dict[str, Any]:
-        """Find which switch port a MAC address is on, across all UISP switches and routers."""
+        """Find which switch port a MAC address is on, across all UISP switches and routers. The address may be
+        on a switch named in switches_not_checked or mac_tables_cut_short without showing in seen_on."""
         return await service.find_mac(mac)
 
     @mcp.tool(annotations=READ)

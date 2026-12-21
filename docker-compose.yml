@@ -2,6 +2,8 @@ services:
   uisp-connector:
     build: .
     restart: unless-stopped
+    # A stop waits for a PoE cycle in flight to put power back (Docker's default is to kill after 10s)
+    stop_grace_period: 90s
     env_file: .env
     environment:
       UISP_TOKEN_FILE: /run/secrets/uisp_token
