@@ -7,8 +7,8 @@ by a caller can never reach a different endpoint.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import re
 import ssl
 from typing import Any
 from urllib.parse import quote
@@ -16,12 +16,13 @@ from urllib.parse import quote
 import certifi
 import httpx
 
-from .config import Config
+from .config import PORT_RE, UUID_RE, Config
 
-UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-PORT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 /._:+@-]{0,63}")
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 READ_ATTEMPTS = 3
+# Shared by every call. Without it a burst of lookups overfills httpx's 100-connection pool, and requests
+# cancelled while queued there leave dead slots behind until nothing gets through.
+MAX_CONCURRENT_READS = 10
 
 
 class UispError(Exception):
@@ -70,6 +71,7 @@ def check_port(value: str) -> str:
 class UispClient:
     def __init__(self, config: Config, transport: httpx.AsyncBaseTransport | None = None):
         self._base = config.api_base
+        self._reads = asyncio.Semaphore(MAX_CONCURRENT_READS)
         self._http = httpx.AsyncClient(
             headers={"x-auth-token": config.uisp_token, "accept": "application/json"},
             timeout=httpx.Timeout(20.0, connect=5.0),
@@ -118,12 +120,14 @@ class UispClient:
         except ValueError:
             raise UispError("UISP sent a reply that is not JSON; check UISP_URL") from None
 
-    async def get(self, *segments: str, params: dict[str, Any] | None = None) -> Any:
-        """Reads are retried. Writes never are, except where a caller does so on purpose."""
+    async def get(self, *segments: str, params: dict[str, Any] | None = None, queue: bool = True) -> Any:
+        """Reads are retried. Writes never are, except where a caller does so on purpose.
+        queue=False skips the shared limit."""
         clean = {k: v for k, v in (params or {}).items() if v is not None}
         for attempt in range(READ_ATTEMPTS):
             try:
-                return await self._send("GET", segments, params=clean)
+                async with self._reads if queue else contextlib.nullcontext():
+                    return await self._send("GET", segments, params=clean)
             except _Unavailable:
                 if attempt == READ_ATTEMPTS - 1:
                     raise
@@ -144,7 +148,9 @@ class UispClient:
         return _rows(await self.get("devices", check_uuid(device_id), "interfaces"))
 
     async def interface(self, device_id: str, port: str) -> dict:
-        return _obj(await self.get("devices", check_uuid(device_id), "interfaces", check_port(port)))
+        # Used while a port's PoE is off, so it must not wait behind a pile of lookups.
+        path = ("devices", check_uuid(device_id), "interfaces", check_port(port))
+        return _obj(await self.get(*path, queue=False))
 
     async def mac_table(self, device_id: str, page_size: int, max_pages: int) -> tuple[list[dict], bool]:
         """The MAC table, and whether all of it was read."""

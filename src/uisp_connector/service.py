@@ -7,11 +7,13 @@ import logging
 import re
 import secrets
 import time
+from collections.abc import Mapping
 from typing import Any
 
 import anyio
 
 from .client import Refused, UispClient, UispError, check_uuid
+from .config import norm_mac
 
 audit = logging.getLogger("uisp_connector.audit")
 
@@ -23,11 +25,6 @@ RESTORE_ATTEMPTS = 6
 SWITCH_TYPES = {
     "eswitch", "uisps", "toughSwitch", "uispr", "uisprlxc", "erouter", "epower", "uispp", "express",
 }
-
-
-def norm_mac(value: Any) -> str:
-    digits = re.sub(r"[^0-9a-f]", "", str(value or "").lower())
-    return ":".join(digits[i : i + 2] for i in range(0, 12, 2)) if len(digits) == 12 else ""
 
 
 def _d(value: Any) -> dict:
@@ -73,9 +70,16 @@ def port_row(iface: dict) -> dict:
     }
 
 
+def _same_kind(port: str, other: str) -> bool:
+    """Named alike apart from the number at the end: 0/1 and 0/8, but not eth1 and switch0 or eth0.10."""
+    return re.sub(r"[0-9]+$", "", port) == re.sub(r"[0-9]+$", "", other)
+
+
 class Service:
-    def __init__(self, client: UispClient):
+    def __init__(self, client: UispClient, gateway_mac: str = "", uplink_ports: Mapping[str, str] | None = None):
         self.client = client
+        self._gateway_mac = gateway_mac
+        self._uplink_ports = dict(uplink_ports or {})
         self._pending: dict[str, tuple[tuple, float]] = {}
         self._write_lock = asyncio.Lock()
 
@@ -230,19 +234,17 @@ class Service:
             raise UispError("PoE is already off on that port")
         if output == "pthru":
             raise UispError("That port uses PoE passthrough, which this tool does not change")
-        if port == _d(device.get("identification")).get("wanInterfaceId"):
-            raise UispError("That port is the device's own uplink; cutting it could strand the device")
+        table = await self._mac_table(device_id)
+        await self._refuse_uplink(device, device_id, port, table)
 
         action = ("poe", device_id, port, off_seconds, output)
         name = device_row(device)["name"]
         if not code:
-            try:
-                table, complete = await self.client.mac_table(device_id, MAC_TABLE_PAGE, MAC_TABLE_MAX_PAGES)
-                macs: Any = sorted({norm_mac(e.get("mac")) for e in table if str(e.get("interfaceId")) == port})[:20]
-                if not complete:
-                    macs.append("more may be behind this port: the MAC table was too large to read fully")
-            except UispError:
-                macs = "unknown (could not read the MAC table)"
+            macs: Any = sorted({norm_mac(e.get("mac")) for e in table or [] if str(e.get("interfaceId")) == port})[:20]
+            if table is None:
+                macs = "unknown (could not read the whole MAC table)"
+            elif not any(_same_kind(str(e.get("interfaceId")), port) for e in table):
+                macs = "unknown (this device does not say which port a MAC is on)"
             return self._preview(action, f"Turn PoE off for {off_seconds}s on {name} port {port}, then back to {output}. "
                                  "Whatever it powers will reboot.", port=port_row(iface), macs_behind_port=macs)
 
@@ -251,6 +253,36 @@ class Service:
             # Finish and restore power even if the caller disconnects part-way.
             with anyio.CancelScope(shield=True):
                 return await self._cycle(device_id, port, output, off_seconds, str(name))
+
+    async def _mac_table(self, device_id: str) -> list[dict] | None:
+        """The device's whole MAC table, or None if any of it could not be read."""
+        try:
+            table, complete = await self.client.mac_table(device_id, MAC_TABLE_PAGE, MAC_TABLE_MAX_PAGES)
+        except UispError:
+            return None
+        return table if complete else None
+
+    async def _refuse_uplink(self, device: dict, device_id: str, port: str, table: list[dict] | None) -> None:
+        """Stop unless it is certain that port is not the device's own way out. If that were cut, UISP could no
+        longer reach the device to turn it back on."""
+        known = {_d(device.get("identification")).get("wanInterfaceId")}
+        if recorded := self._uplink_ports.get(device_id):
+            if recorded == port:
+                known.add(recorded)
+            else:
+                status = _d((await self.client.interface(device_id, recorded)).get("status"))
+                known.add(recorded if status.get("plugged") is True else "recorded uplink has no link")
+        for entry in table or []:
+            seen_on = str(entry.get("interfaceId"))
+            # Some devices only name a bridge or link group here, which does not say which port it is.
+            if self._gateway_mac and norm_mac(entry.get("mac")) == self._gateway_mac and _same_kind(seen_on, port):
+                known.add(seen_on)
+        known.discard(None)
+        if port in known:
+            raise UispError("That port is the device's own uplink; cutting it could strand the device")
+        if len(known) != 1 or "recorded uplink has no link" in known:
+            raise UispError("The connector cannot tell which port is this device's own uplink, so it will not cut "
+                            "PoE here. See GATEWAY_MAC and UPLINK_PORTS in the README")
 
     async def _output(self, device_id: str, port: str) -> Any:
         """The port's PoE setting right now, or None if it cannot be read."""

@@ -76,9 +76,21 @@ action. It is a guard against mistakes, not proof that a person agreed, so keep 
 these two tools.
 
 PoE cycling writes the port's settings back with PoE off, waits, restores the original value and checks it. It refuses
-ports with no PoE, PoE already off, passthrough, or the device's own uplink as UISP reports it. It reads the port again
+ports with no PoE, PoE already off or passthrough, and the device's own uplink (see below). It reads the port again
 just before each write, so it refuses a port that changed since the preview and keeps an edit made in UISP during the
 cycle. If UISP rejects the change, for example because the token is read-only, it says so and changes nothing.
+
+**Tell it where the uplinks are.** If a device's own uplink port lost power, UISP could no longer reach the device to
+turn it back on. UISP often doesn't say which port that is, so the connector works it out and refuses to cycle PoE when
+it can't be sure:
+
+- `GATEWAY_MAC`: the MAC address of your main router on the network your devices are managed from. The port that leads
+  to it is the uplink. This is enough for switches that report MAC addresses per port.
+- `UPLINK_PORTS`: for devices that only report a bridge such as `switch0` (EdgeRouters do), list the uplink port by
+  hand as `DEVICE_ID=PORT`, separated by commas. Update it if you move the cable: the connector only notices a move
+  when the listed port has no link.
+
+If the two disagree, it refuses.
 
 A normal stop waits for a cycle in progress to put power back: `docker compose stop` and `up -d` allow 90 seconds, and
 the local mode finishes the cycle before it exits on SIGTERM or Ctrl-C. **If the process is killed or the machine loses
@@ -91,6 +103,7 @@ the connector's own network path.
 - IDs and port names are checked and encoded, so they can't reach other UISP endpoints
 - Returns chosen fields only. It never calls the credential, user or backup endpoints
 - Never follows redirects; limits request and response sizes; never logs tokens
+- Sends UISP at most 10 reads at a time across all calls, so a burst of lookups can't jam it
 - Dependencies are pinned by hash
 
 ## Develop

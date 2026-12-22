@@ -52,7 +52,7 @@ def safe(fn):
 
 
 def build_server(config: Config, client: UispClient, service: Service | None = None) -> MCPServer:
-    service = service or Service(client)
+    service = service or Service(client, config.gateway_mac, config.uplink_ports)
     mcp = MCPServer("uisp-connector", instructions=INSTRUCTIONS, version="0.1.0", log_level="WARNING")
 
     @mcp.tool(annotations=READ)

@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 API_PREFIX = "/nms/api/v2.1"
 MIN_TOKEN_LENGTH = 32
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+PORT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 /._:+@-]{0,63}")
 
 
 class ConfigError(Exception):
     """A setting is missing or unsafe."""
+
+
+def norm_mac(value: Any) -> str:
+    digits = re.sub(r"[^0-9a-f]", "", str(value or "").lower())
+    return ":".join(digits[i : i + 2] for i in range(0, 12, 2)) if len(digits) == 12 else ""
 
 
 @dataclass(frozen=True)
@@ -26,6 +35,8 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 8080
     allowed_hosts: tuple[str, ...] = ()
+    gateway_mac: str = ""
+    uplink_ports: Mapping[str, str] = field(default_factory=dict)
 
 
 def _secret(env: Mapping[str, str], name: str) -> str:
@@ -48,6 +59,18 @@ def _api_base(raw: str) -> str:
     if parts.path.strip("/"):
         raise ConfigError("UISP_URL must be the bare address, with no path after it")
     return f"https://{parts.netloc}{API_PREFIX}"
+
+
+def _uplink_ports(raw: str) -> dict[str, str]:
+    """DEVICE_ID=PORT pairs, separated by commas."""
+    ports: dict[str, str] = {}
+    for pair in filter(None, (p.strip() for p in raw.split(","))):
+        device_id, _, port = (part.strip() for part in pair.partition("="))
+        device_id = device_id.lower()
+        if not UUID_RE.fullmatch(device_id) or not PORT_RE.fullmatch(port) or ".." in port or device_id in ports:
+            raise ConfigError("UPLINK_PORTS must list each device once, as DEVICE_ID=PORT,DEVICE_ID=PORT")
+        ports[device_id] = port
+    return ports
 
 
 def load_config(env: Mapping[str, str] | None = None, *, http: bool = True) -> Config:
@@ -78,6 +101,10 @@ def load_config(env: Mapping[str, str] | None = None, *, http: bool = True) -> C
     if any(h == "*" for h in hosts):
         raise ConfigError("CONNECTOR_ALLOWED_HOSTS must list real host names, not *")
 
+    gateway_mac = norm_mac(env.get("GATEWAY_MAC", ""))
+    if env.get("GATEWAY_MAC", "").strip() and not gateway_mac:
+        raise ConfigError("GATEWAY_MAC must be a full MAC address")
+
     return Config(
         api_base=_api_base(env.get("UISP_URL", "")),
         uisp_token=uisp_token,
@@ -88,4 +115,6 @@ def load_config(env: Mapping[str, str] | None = None, *, http: bool = True) -> C
         host=env.get("CONNECTOR_HOST", "").strip() or "127.0.0.1",
         port=port,
         allowed_hosts=hosts,
+        gateway_mac=gateway_mac,
+        uplink_ports=_uplink_ports(env.get("UPLINK_PORTS", "")),
     )

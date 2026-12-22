@@ -63,7 +63,7 @@ def main() -> None:
         sys.exit(f"Not starting: {exc}")
     client = UispClient(config)
     if stdio:
-        service = Service(client)
+        service = Service(client, config.gateway_mac, config.uplink_ports)
         run_stdio(build_server(config, client, service).run_stdio_async, service.wait_for_writes)
     else:
         # One process only: confirmation codes live in memory.

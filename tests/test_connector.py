@@ -441,3 +441,190 @@ def test_http_access(uisp, headers, status):
                                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
                 return health.status_code, resp.status_code
     assert run(go()) == (200, status)
+
+
+# -- never cut a device's own uplink -------------------------------------------
+GATEWAY = "00:00:5e:00:53:fe"
+
+
+def guarded(uisp, gateway_mac=GATEWAY, uplink_ports=None):
+    """A service on a UISP that, like some real ones, does not say which port is the uplink."""
+    for d in uisp.devices:
+        d["identification"]["wanInterfaceId"] = None
+    return Service(UispClient(CONFIG, httpx.MockTransport(uisp)), gateway_mac, uplink_ports)
+
+
+def test_port_that_leads_to_the_gateway_is_refused(uisp):
+    uisp.macs[SW].append(("0/1", GATEWAY))
+    with pytest.raises(UispError, match="own uplink"):
+        run(guarded(uisp).cycle_poe(SW, "0/1", 5, None))
+
+
+def test_port_is_allowed_when_the_gateway_is_on_another_one(uisp):
+    uisp.macs[SW].append(("0/8", GATEWAY))
+    assert run(guarded(uisp).cycle_poe(SW, "0/1", 5, None))["confirmation_code"]
+
+
+@pytest.mark.parametrize("seen_on", [None, "switch0", "switch0.1", "3/1"])  # nowhere, on a bridge, on a link group
+def test_unknown_uplink_is_refused(uisp, seen_on):
+    if seen_on:
+        uisp.macs[SW].append((seen_on, GATEWAY))
+    with pytest.raises(UispError, match="cannot tell which port"):
+        run(guarded(uisp).cycle_poe(SW, "0/1", 5, None))
+
+
+def test_unknown_uplink_is_refused_without_a_gateway_setting(uisp):
+    with pytest.raises(UispError, match="cannot tell which port"):
+        run(guarded(uisp, gateway_mac="").cycle_poe(SW, "0/1", 5, None))
+
+
+def test_recorded_uplink_is_used_when_uisp_only_shows_a_bridge(uisp):
+    uisp.macs[SW].append(("switch0", GATEWAY))
+    uisp.ports["0/8"]["status"] = {"plugged": True}
+    svc = guarded(uisp, uplink_ports={SW: "0/8"})
+    assert run(svc.cycle_poe(SW, "0/1", 5, None))["confirmation_code"]
+    with pytest.raises(UispError, match="own uplink"):
+        run(svc.cycle_poe(SW, "0/8", 5, None))
+
+
+@pytest.mark.parametrize("status", [{"plugged": False}, {}])
+def test_recorded_uplink_with_no_link_is_not_trusted(uisp, status):  # the cable was moved
+    uisp.ports["0/8"]["status"] = status
+    with pytest.raises(UispError, match="cannot tell which port"):
+        run(guarded(uisp, uplink_ports={SW: "0/8"}).cycle_poe(SW, "0/1", 5, None))
+
+
+def test_disagreement_about_the_uplink_is_refused(uisp):
+    uisp.macs[SW].append(("0/2", GATEWAY))
+    uisp.ports["0/8"]["status"] = {"plugged": True}
+    with pytest.raises(UispError, match="cannot tell which port"):
+        run(guarded(uisp, uplink_ports={SW: "0/8"}).cycle_poe(SW, "0/1", 5, None))
+
+
+def test_uplink_is_checked_again_when_confirming(uisp):
+    uisp.macs[SW].append(("0/8", GATEWAY))
+    svc = guarded(uisp)
+    code = run(svc.cycle_poe(SW, "0/1", 5, None))["confirmation_code"]
+    uisp.macs[SW][-1] = ("0/1", GATEWAY)
+    with pytest.raises(UispError, match="own uplink"):
+        run(svc.cycle_poe(SW, "0/1", 5, code))
+    assert uisp.writes == []
+
+
+def test_preview_does_not_claim_an_empty_port_when_macs_are_only_known_per_bridge(uisp):
+    uisp.macs[SW] = [("switch0", GATEWAY), ("switch0", AP)]
+    uisp.ports["0/8"]["status"] = {"plugged": True}
+    preview = run(guarded(uisp, uplink_ports={SW: "0/8"}).cycle_poe(SW, "0/1", 5, None))
+    assert "unknown" in preview["macs_behind_port"]
+
+
+def test_uplink_settings_are_read(monkeypatch):
+    config = load_config({**ENV, "GATEWAY_MAC": "00-00-5E-00-53-FE", "UPLINK_PORTS": f"{SW.upper()}=eth4, {CORE}=0/8"})
+    assert config.gateway_mac == GATEWAY and config.uplink_ports == {SW: "eth4", CORE: "0/8"}
+
+
+@pytest.mark.parametrize("change", [
+    {"GATEWAY_MAC": "nope"}, {"UPLINK_PORTS": "eth4"}, {"UPLINK_PORTS": "not-an-id=eth4"},
+    {"UPLINK_PORTS": f"{SW}="}, {"UPLINK_PORTS": f"{SW}=../x"}, {"UPLINK_PORTS": f"{SW}=eth1,{SW}=eth2"},
+])
+def test_bad_uplink_settings_are_refused(change):
+    with pytest.raises(ConfigError):
+        load_config({**ENV, **change})
+
+
+def test_server_passes_uplink_settings_on(uisp):
+    uisp.devices[0]["identification"]["wanInterfaceId"] = None
+    uisp.macs[SW].append(("0/8", GATEWAY))
+    config = Config(api_base=CONFIG.api_base, uisp_token="uisp-secret", connector_token=TOKEN, enable_writes=True,
+                    gateway_mac=GATEWAY)
+    server = build_server(config, UispClient(config, httpx.MockTransport(uisp)))
+    result = run(server.call_tool("uisp_cycle_poe", {"device_id": SW, "port": "0/1"}))
+    assert "confirmation_code" in str(result)
+
+
+# -- a burst of lookups must not jam the connector -----------------------------
+def many_switches(count=20):
+    return [device(f"{n:08d}-2222-3333-4444-555555555555", f"sw{n}", f"00:00:5e:00:53:{n:02x}") for n in range(count)]
+
+
+def test_requests_to_uisp_are_limited_across_all_calls(uisp):
+    uisp.devices, active, peak = many_switches(), 0, 0
+    uisp.macs = {d["identification"]["id"]: [] for d in uisp.devices}
+
+    async def slow(request):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.001)
+        active -= 1
+        return uisp(request)
+
+    async def go():
+        svc = Service(UispClient(CONFIG, httpx.MockTransport(slow)))
+        await asyncio.gather(*(svc.find_mac(AP) for _ in range(20)))
+
+    run(go())
+    assert 1 < peak <= client_module.MAX_CONCURRENT_READS
+
+
+def test_connector_recovers_after_a_burst_of_abandoned_lookups():
+    """httpx keeps dead slots when queued requests are cancelled; once all are dead nothing gets through.
+    Needs real sockets: the mock transport has no connection pool."""
+    devices = many_switches()
+
+    async def answer(reader, writer):
+        try:
+            while line := await reader.readline():
+                while (await reader.readline()).strip():
+                    pass
+                path = line.split()[1].decode()
+                if "mac-table" in path:
+                    await asyncio.sleep(1)
+                body = json.dumps({"version": "x"} if path.endswith("version") else devices).encode()
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+                await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    async def go():
+        server = await asyncio.start_server(answer, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        client = UispClient(Config(api_base=f"http://127.0.0.1:{port}/nms/api/v2.1", uisp_token="uisp-secret"))
+        svc = Service(client)
+
+        async def abandoned():
+            with anyio.move_on_after(0.4):
+                await svc.find_mac(AP)
+
+        for _ in range(4):
+            await asyncio.gather(*(abandoned() for _ in range(40)))
+        try:
+            return await asyncio.wait_for(svc.status(), 5)
+        finally:
+            await client.aclose()
+            server.close()
+
+    assert run(go())["devices"] == 20
+
+
+def test_poe_reads_do_not_wait_behind_lookups(uisp):
+    """Putting power back must not queue behind a pile of slow lookups."""
+    async def stuck_lookups(request):
+        if b"mac-table" in request.url.raw_path:
+            await asyncio.sleep(30)
+        return uisp(request)
+
+    async def go():
+        client = UispClient(CONFIG, httpx.MockTransport(stuck_lookups))
+        lookups = [asyncio.ensure_future(client.mac_table(SW, 10, 1)) for _ in range(50)]
+        await asyncio.sleep(0.05)
+        try:
+            return await asyncio.wait_for(client.interface(SW, "0/1"), 2)
+        finally:
+            for task in lookups:
+                task.cancel()
+            await asyncio.gather(*lookups, return_exceptions=True)
+
+    assert run(go())["identification"]["name"] == "0/1"
